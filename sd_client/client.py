@@ -29,6 +29,8 @@ from sd_core.dirs import get_data_dir
 from sd_core.models import Event
 from sd_transform.heartbeats import heartbeat_merge
 from .config import load_config
+from sd_core.const import SERVER_PROTOCOL
+from sd_core.server_discovery import get_active_server_url
 
 
 os.environ.pop('HTTP_PROXY', None)
@@ -40,6 +42,7 @@ CACHE_KEY = "Sundial"
 logging.getLogger("requests").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
+DEFAULT_REQUEST_TIMEOUT_S = 5.0
 
 def _log_request_exception(e: req.RequestException):
     """
@@ -113,10 +116,10 @@ class ActivityWatchClient:
     def __init__(
             self,
             client_name: str = "unknown",
-            testing=False,
-            host=None,
-            port=None,
-            protocol="http",
+            testing: bool = False,
+            host: Optional[str] = None,
+            port: Optional[int] = None,
+            protocol: str = SERVER_PROTOCOL,
     ) -> None:
         """
         A handy wrapper around the sd-server REST API. The recommended way of interacting with the server.
@@ -137,22 +140,37 @@ class ActivityWatchClient:
         server_config = _config["server" if not testing else "server-testing"]
         client_config = _config["client" if not testing else "client-testing"]
 
-        server_host = host or server_config["hostname"]
-        server_port = port or server_config["port"]
-        self.server_address = "{protocol}://{host}:{port}".format(
-            protocol=protocol, host=server_host, port=server_port
+        self._protocol = protocol
+        self._server_host = host or server_config["hostname"]
+
+        configured_port = port if port is not None else server_config.get("port")
+        self._fixed_port: Optional[int] = (
+            int(configured_port) if configured_port and int(configured_port) != 0 else None
         )
 
-        self.instance = SingleInstance(
-            f"{self.client_name}-at-{server_host}-on-{server_port}"
-        )
+        # Lock per client_name + mode rather than ephemeral port
+        mode_tag = "testing" if testing else "prod"
+        self.instance = SingleInstance(f"{self.client_name}-{mode_tag}")
 
         self.commit_interval = client_config["commit_interval"]
 
+        self._session = req.Session()
+        self._session.trust_env = False  # Bypass system HTTP_PROXY/HTTPS_PROXY for loopback
+
         self.request_queue = RequestQueue(self)
         # Dict of each last heartbeat in each bucket
-        self.last_heartbeat = {}  # type: Dict[str, Event]
+        self.last_heartbeat: Dict[str, Event] = {}
 
+    @property
+    def server_address(self) -> str:
+        if self._fixed_port is not None:
+            return f"{self._protocol}://{self._server_host}:{self._fixed_port}"
+
+        live_url = get_active_server_url(host=self._server_host)
+        if not live_url:
+            raise req.exceptions.ConnectionError("sd-server is not running or runtime port file is missing")
+        return live_url
+    
     #
     #   Get/Post base requests
     #
@@ -169,14 +187,17 @@ class ActivityWatchClient:
 
     def _get_headers(self) -> Dict[str, str]:
         """Generate common request headers with authentication token."""
-        return {
-            "Content-type": "application/json",
+        headers = {
+            "Content-Type": "application/json",
             "charset": "utf-8",
-            "Authorization": _generate_token()
         }
+        token = _generate_token()
+        if token:
+            headers["Authorization"] = token
+        return headers
     
     @always_raise_for_request_errors
-    def _get(self, endpoint: str, params: Optional[dict] = None) -> req.Response:
+    def _get(self, endpoint: str, params: Optional[dict] = None, timeout: float = DEFAULT_REQUEST_TIMEOUT_S) -> req.Response:
         """
          Make a GET request to Cobbler and return the response. This is a helper for getting data from the Cobbler API
          
@@ -185,7 +206,7 @@ class ActivityWatchClient:
          
          @return A : class : ` Response ` object that can be used to inspect the
         """
-        return req.get(self._url(endpoint), params=params, headers=self._get_headers())
+        return req.get(self._url(endpoint), params=params, headers=self._get_headers(), timeout=timeout,)
     
     @always_raise_for_request_errors
     def _post(
@@ -193,6 +214,7 @@ class ActivityWatchClient:
             endpoint: str,
             data: Union[List[Any], Dict[str, Any]],
             params: Optional[dict] = None,
+            timeout: float = DEFAULT_REQUEST_TIMEOUT_S,
     ) -> req.Response:
         """
              Send a POST request to the API. This is a helper for : meth : ` _get ` and
@@ -209,10 +231,11 @@ class ActivityWatchClient:
             data=bytes(json.dumps(data), "utf8"),
             headers=self._get_headers(),
             params=params,
+            timeout=timeout,
         )
 
     @always_raise_for_request_errors
-    def _delete(self, endpoint: str, data: Any = dict()) -> req.Response:
+    def _delete(self, endpoint: str, data: Any = dict(), timeout: float = DEFAULT_REQUEST_TIMEOUT_S,) -> req.Response:
         """
          Send a DELETE request to Cobbler. This is a helper method for : meth : ` delete_and_recover `.
          
@@ -221,7 +244,7 @@ class ActivityWatchClient:
          
          @return A : class : ` req. Response ` object
         """
-        return req.delete(self._url(endpoint), data=json.dumps(data), headers=self._get_headers())
+        return req.delete(self._url(endpoint), data=json.dumps(data), headers=self._get_headers(), timeout=timeout,)
 
     def get_info(self):
         """
@@ -642,270 +665,221 @@ Bucket = namedtuple("Bucket", ["id", "type"])
 
 
 class RequestQueue(threading.Thread):
-    """Used to asynchronously send heartbeats.
+    """Asynchronously batches and dispatches heartbeats to sd-server.
 
-    Handles:
-        - Cases where the server is temporarily unavailable
-        - Saves all queued requests to file in case of a server crash
+    Survives:
+    - Startup prior to user sign-in (missing credentials)
+    - Server crashes and restarts on a new dynamic port
+    - User sign-out / account switches
     """
 
-    VERSION = 1  # update this whenever the queue-file format changes
+    VERSION = 1
+    RECONNECT_INTERVAL_S = 10.0
+    EMPTY_POLL_INTERVAL_S = 0.2
+    RETRY_BACKOFF_S = 0.5
 
     def __init__(self, client: ActivityWatchClient) -> None:
-        """
-         Initializes the activity watch thread. Initializes the connection to the queue and starts the thread
-         
-         @param client - The client to use for
-        """
-        threading.Thread.__init__(self, daemon=True)
-
+        super().__init__(name=f"RequestQueue-{client.client_name}", daemon=True)
         self.client = client
-
         self.connected = False
+
         self._stop_event = threading.Event()
+        self._queue_lock = threading.Lock()
+        self._registered_buckets: List[Bucket] = []
 
-        # Buckets that will have events queued to them, will be created if they don't exist
-        self._registered_buckets = []  # type: List[Bucket]
+        self._queued_dir = os.path.join(get_data_dir("sd-client"), "queued")
+        os.makedirs(self._queued_dir, exist_ok=True)
 
-        self._attempt_reconnect_interval = 10
+        self._persistqueue: Optional[SQLiteQueue] = None
+        self._active_user_email: Optional[str] = None
+        self._current: Optional[QueuedRequest] = None
 
-        # Setup failed queues file
-        data_dir = get_data_dir("sd-client")
-        queued_dir = os.path.join(data_dir, "queued")
-        # Create a directory if it doesn t exist.
-        if not os.path.exists(queued_dir):
-            os.makedirs(queued_dir)
-        cached_credentials = cache_user_credentials(CACHE_KEY)
-        # If cache_user_credentials is set to True the user credentials are cached and stored in the cache file.
-        if cached_credentials:
-            user_email = cached_credentials.get("email")
+        self._ensure_persistqueue()
 
-            persistqueue_path = os.path.join(
-                queued_dir,
-                "{}{}.{}.v{}.persistqueue".format(
-                    self.client.client_name,
-                    "-testing" if client.testing else "",
-                    user_email,
-                    self.VERSION,
-                ),
-            )
+    # ------------------------------------------------------------------
+    # Credential & SQLiteQueue Lifecycle
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _valid_credentials() -> Optional[dict]:
+        creds = credentials()
+        if not creds:
+            return None
+        if not creds.get("email") or not creds.get("encrypted_db_key") or not creds.get("user_key"):
+            return None
+        return creds
 
-            logger.debug(f"queue path '{persistqueue_path}'")
+    def _queue_path_for_user(self, user_email: str) -> str:
+        mode_suffix = "-testing" if self.client.testing else ""
+        filename = f"{self.client.client_name}{mode_suffix}.{user_email}.v{self.VERSION}.persistqueue"
+        return os.path.join(self._queued_dir, filename)
+
+    def _close_persistqueue_unlocked(self) -> None:
+        if self._persistqueue is not None:
+            try:
+                if hasattr(self._persistqueue, "close"):
+                    self._persistqueue.close()
+            except Exception:
+                logger.debug("Ignoring error while closing previous persistqueue", exc_info=True)
+            finally:
+                self._persistqueue = None
+                self._active_user_email = None
+                self._current = None
+
+    def _ensure_persistqueue(self) -> bool:
+        """
+        Ensures `self._persistqueue` is opened for the currently signed-in user.
+        Returns False if no valid credentials exist yet.
+        """
+        creds = self._valid_credentials()
+        if creds is None:
+            with self._queue_lock:
+                self._close_persistqueue_unlocked()
+            return False
+
+        user_email = creds["email"]
+        with self._queue_lock:
+            if self._persistqueue is not None and self._active_user_email == user_email:
+                return True
+
+            self._close_persistqueue_unlocked()
+            queue_path = self._queue_path_for_user(user_email)
+            logger.debug("Opening persistqueue at '%s'", queue_path)
 
             self._persistqueue = SQLiteQueue(
-                persistqueue_path, multithreading=True, auto_commit=False, passwd='test123@'
+                queue_path,
+                multithreading=True,
+                auto_commit=False,
+                passwd="test123@",
             )
-            self._current = None  # type: Optional[QueuedRequest]
+            self._active_user_email = user_email
+            self._current = None
+            return True
 
+    # ------------------------------------------------------------------
+    # Queue Operations (Thread-Safe)
+    # ------------------------------------------------------------------
     def _reset(self) -> None:
-        """
-         Reset the persist queue to the initial state. This is called when we have a change in the persistence queue
-         
-         
-         @return True if there is a
-        """
-        self._persistqueue.empty()
-        self._current = None
+        with self._queue_lock:
+            if self._persistqueue is not None:
+                self._persistqueue.empty()
+            self._current = None
 
     def _get_next(self) -> Optional[QueuedRequest]:
-        """
-         Get the next request from the persist queue. This is called by : meth : ` _task_done ` to ensure that there is at least one request in the queue.
-         
-         
-         @return The next request or None if none are available ( in which case the queue is empty
-        """
-        # self._current will always hold the next not-yet-sent event,
-        # until self._task_done() is called.
-        # Returns the current object or None if there is no current object.
-        if not self._current:
-            try:
-                self._current = self._persistqueue.get(block=False)
-            except Empty:
+        with self._queue_lock:
+            if self._persistqueue is None:
                 return None
-        return self._current
+            if self._current is None:
+                try:
+                    self._current = self._persistqueue.get(block=False)
+                except Empty:
+                    return None
+            return self._current
 
     def _task_done(self) -> None:
-        """
-         Called when task is done. This is the last step in the persist queue's _task_done method.
-         
-         
-         @return ` ` None ` ` to indicate that there are no more
-        """
-        self._current = None
-        self._persistqueue.task_done()
+        with self._queue_lock:
+            self._current = None
+            if self._persistqueue is not None:
+                self._persistqueue.task_done()
 
+    def _qsize(self) -> int:
+        with self._queue_lock:
+            return self._persistqueue.qsize() if self._persistqueue is not None else 0
+
+    def add_request(self, endpoint: str, data: dict) -> None:
+        """Enqueue a heartbeat payload to disk if the user is signed in."""
+        assert "/heartbeat" in endpoint
+        assert isinstance(data, dict)
+
+        if not self._ensure_persistqueue():
+            logger.debug("User not signed in; dropping unauthenticated heartbeat.")
+            return
+
+        with self._queue_lock:
+            if self._persistqueue is not None:
+                self._persistqueue.put(QueuedRequest(endpoint, data))
+
+    def register_bucket(self, bucket_id: str, event_type: str) -> None:
+        self._registered_buckets.append(Bucket(bucket_id, event_type))
+
+    # ------------------------------------------------------------------
+    # Connection & Dispatch Loop
+    # ------------------------------------------------------------------
     def _create_buckets(self) -> None:
-        """
-         Create buckets if they don't exist. This is called when the user clicks the Create button in the Google Drive.
-         
-         
-         @return None on success error code on failure. Note that the return value is ignored
-        """
-        # Create all registered buckets.
         for bucket in self._registered_buckets:
             self.client.create_bucket(bucket.id, bucket.type)
 
     def _try_connect(self) -> bool:
-        """
-         Try to connect to sd - server. If connection fails create buckets and return True
-         
-         
-         @return True if connection succeeds
-        """
-        try:  # Try to connect
-            db_key = ""
-            cached_credentials = cache_user_credentials(CACHE_KEY)
-            # Returns the encrypted db_key if the cached credentials are cached.
-            if cached_credentials != None:
-                db_key = cached_credentials.get("encrypted_db_key")
-            else:
-                db_key == None
-            key = load_key("user_key")
-            # True if the database key is None or the key is None.
-            if db_key == None or key == None:
-                self.connected = False
-                return self.connected
+        if not self._ensure_persistqueue():
+            self.connected = False
+            return False
+
+        try:
             self._create_buckets()
             self.connected = True
-            logger.info(
-                "Connection to sd-server established by {}".format(
-                    self.client.client_name
-                )
-            )
+            logger.info("Connection to sd-server established by %s", self.client.client_name)
         except req.RequestException:
             self.connected = False
 
         return self.connected
 
-    def wait(self, seconds) -> bool:
-        """
-         Wait for the thread to stop. This is a wrapper around : meth : ` threading. Event. wait `
-         
-         @param seconds - Number of seconds to wait.
-         
-         @return True if the thread stopped False otherwise. >>> thread. wait ( 0 ) Traceback ( most recent call last ) : ThreadUninterruptible :
-        """
-        return self._stop_event.wait(seconds)
-
-    def should_stop(self) -> bool:
-        """
-         Check if the thread should stop. This is used to prevent deadlock when multiple threads are trying to run the test in parallel.
-         
-         
-         @return True if the thread should stop False otherwise. Note that it is possible that the thread has already stopped
-        """
-        return self._stop_event.is_set()
-
     def _dispatch_request(self) -> None:
-        """
-         Dispatch next request from queue. This is a blocking method and should be called in a thread to avoid blocking the caller
-         
-         
-         @return None if there are no requests to
-        """
+        if not self._ensure_persistqueue():
+            self.connected = False
+            return
+
         request = self._get_next()
-        # wait for the queue to be empty
-        if not request:
-            self.wait(0.2)  # seconds to wait before re-polling the empty queue
+        if request is None:
+            self.wait(self.EMPTY_POLL_INTERVAL_S)
             return
 
         try:
             self.client._post(request.endpoint, request.data)
-        except req.exceptions.ConnectTimeout:
-            # Triggered by:
-            #   - server not running (connection refused)
-            #   - server not responding (timeout)
-            # Safe to retry according to requests docs:
-            #   https://requests.readthedocs.io/en/latest/api/#requests.ConnectTimeout
-
+        except (req.exceptions.ConnectionError, req.exceptions.Timeout):
+            # Server crashed, hung, or is restarting on a new ephemeral port.
+            # Keep `self._current` intact (do NOT call _task_done) so it retries after reconnect.
             self.connected = False
-            logger.warning(
-                "Connection refused or timeout, will queue requests until connection is available."
-            )
-            # wait a bit before retrying, so we don't spam the server (or logs), see:
-            #  - https://github.com/ActivityWatch/activitywatch/issues/815
-            #  - https://github.com/ActivityWatch/activitywatch/issues/756#issuecomment-1266662861
-            sleep(0.5)
+            logger.warning("sd-server unreachable; keeping heartbeat queued until reconnect.")
+            self.wait(self.RETRY_BACKOFF_S)
             return
-        except req.RequestException as e:
-            # This method is used to retry the request.
-            if e.response and e.response.status_code == 400:
-                # HTTP 400 - Bad request
-                # Example case: https://github.com/ActivityWatch/activitywatch/issues/815
-                # We don't want to retry, because a bad payload is likely to fail forever.
-                logger.error(f"Bad request, not retrying: {request.data}")
-            elif e.response and e.response.status_code == 500:
-                # HTTP 500 - Internal server error
-                # It is possible that the server is in a bad state (and will recover on restart),
-                # in which case we want to retry. I hope this can never caused by a bad payload.
-                logger.error(f"Internal server error, retrying: {request.data}")
-                sleep(0.5)
+        except req.RequestException as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status is not None and status >= 500:
+                logger.error("Server error (%s), retrying heartbeat: %s", status, request.data)
+                self.wait(self.RETRY_BACKOFF_S)
                 return
-            else:
-                logger.exception(f"Unknown error, not retrying: {request.data}")
+            if status == 401:
+                self.connected = False
+                logger.warning("Unauthorized (401) from sd-server; pausing dispatch until re-auth.")
+                self.wait(self.RETRY_BACKOFF_S)
+                return
+            logger.error("Non-retryable HTTP error (%s), dropping payload: %s", status, request.data)
         except Exception:
-            logger.exception(f"Unknown error, not retrying: {request.data}")
+            logger.exception("Unexpected error dispatching heartbeat, dropping payload: %s", request.data)
 
-        # Mark the request as done
         self._task_done()
 
     def run(self) -> None:
-        """
-         Main loop of the thread. Connects to the server and dispatches requests until connection is lost
-        """
         self._stop_event.clear()
-        # Connect to server and dispatch requests.
         while not self.should_stop():
-            # Connect
-            # Try to connect to the server.
             while not self._try_connect():
                 logger.warning(
-                    "Not connected to server, {} requests in queue".format(
-                        self._persistqueue.qsize()
-                    )
+                    "Not connected to sd-server (or awaiting sign-in), %d requests queued",
+                    self._qsize(),
                 )
-                # Wait for the attempt to reconnect.
-                if self.wait(self._attempt_reconnect_interval):
+                if self.wait(self.RECONNECT_INTERVAL_S):
                     break
 
-            # Dispatch requests until connection is lost or thread should stop
-            # Dispatches requests to the server.
             while self.connected and not self.should_stop():
                 self._dispatch_request()
 
+        with self._queue_lock:
+            self._close_persistqueue_unlocked()
+
     def stop(self) -> None:
-        """
-         Stop the timer. This is a no - op if the timer is already stopped.
-         
-         
-         @return ` ` None ` ` in all cases ( always
-        """
         self._stop_event.set()
 
-    def add_request(self, endpoint: str, data: dict) -> None:
-        """
-         Add a request to the queue. This is a blocking call. If you want to wait for a response use
-         
-         @param endpoint - The endpoint to send the request to
-         @param data - The data to send to the endpoint. Must be a dict
-         
-         @return The id of the
-        """
-        """
-        Add a request to the queue.
-        NOTE: Only supports heartbeats
-        """
-        assert "/heartbeat" in endpoint
-        assert isinstance(data, dict)
-        self._persistqueue.put(QueuedRequest(endpoint, data))
+    def wait(self, seconds: float) -> bool:
+        return self._stop_event.wait(seconds)
 
-    def register_bucket(self, bucket_id: str, event_type: str) -> None:
-        """
-         Register a bucket to be notified of events. This is a convenience method for subclasses to register their own buckets and to avoid having to re - register them every time they are called
-         
-         @param bucket_id - The ID of the bucket
-         @param event_type - The type of event that triggered this bucket
-         
-         @return The newly registered : class : ` Bucket ` object
-        """
-        self._registered_buckets.append(Bucket(bucket_id, event_type))
+    def should_stop(self) -> bool:
+        return self._stop_event.is_set()

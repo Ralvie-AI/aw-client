@@ -3,14 +3,14 @@ from sd_core.config import load_config_toml
 default_config = """
 [server]
 hostname = "127.0.0.1"
-port = "7600"
+port = "0"
 
 [client]
 commit_interval = 10
 
 [server-testing]
 hostname = "127.0.0.1"
-port = "5666"
+port = "0"
 
 [client-testing]
 commit_interval = 5

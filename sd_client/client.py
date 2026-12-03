@@ -6,7 +6,6 @@ import socket
 import threading
 from collections import namedtuple
 from datetime import datetime
-from time import sleep
 from typing import (
     Any,
     Callable,
@@ -23,7 +22,6 @@ from .persistqueue import SQLiteQueue
 from .singleinstance import SingleInstance
 from .persistqueue.exceptions import Empty
 
-from sd_core.util import load_key
 from sd_core.cache import *
 from sd_core.dirs import get_data_dir
 from sd_core.models import Event
